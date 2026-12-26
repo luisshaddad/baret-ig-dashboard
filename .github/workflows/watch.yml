@@ -1,0 +1,95 @@
+# Written by the publisher on every run. Edits made here are overwritten.
+name: Capture watchdog
+on:
+  schedule:
+    - cron: "37 */2 * * *"
+  workflow_dispatch:
+permissions:
+  contents: read
+  issues: write
+concurrency: capture-watchdog
+jobs:
+  watch:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check the last publish
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REPOSITORY: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          owner="${REPOSITORY%%/*}"
+          page="https://${owner}.github.io/${REPOSITORY#*/}/"
+          stamp=""
+          for attempt in 1 2 3 4; do
+            if curl -fsSL --max-time 30 -o health.json \
+                 "${page}health.json?t=$(date +%s)" &&
+               published="$(jq -er .published_at health.json)" &&
+               stamp="$(date -d "$published" +%s)"; then
+              break
+            fi
+            stamp=""
+            sleep 20
+          done
+
+          why=""
+          late=""
+          kind="none reported"
+          if [ -z "$stamp" ]; then
+            why="the status file could not be read"
+            age="unknown"
+            kind="unknown"
+          else
+            seconds=$(( $(date +%s) - stamp ))
+            age="$(( seconds / 3600 ))"
+            failed="$(jq -r '.last_run.ok == false' health.json)"
+            found="$(jq -r '.last_run.error // "" | tostring' health.json |
+                     tr -cd 'A-Za-z0-9_' | cut -c1-60)"
+            if [ -n "$found" ]; then kind="$found"; fi
+            if [ "$seconds" -gt 21600 ]; then
+              why="no publish for $age hours"
+            elif [ "$failed" = true ]; then
+              why="the last run failed"
+            else
+              last="$(jq -r '.coverage.last? // ""' health.json)"
+              limit="$(jq -r '(.coverage.limit_hours? // empty) | floor' \
+                       health.json 2>/dev/null | tr -cd '0-9')"
+              if [ -n "$last" ] && [ -n "$limit" ] &&
+                 seen="$(date -d "$last" +%s)" &&
+                 [ $(( $(date +%s) - seen )) -gt $(( limit * 3600 )) ]; then
+                why="the story capture is late"
+              fi
+              if good="$(jq -er '.last_backup | objects | .good_at |
+                   strings // ""' health.json)" &&
+                 made="$(date -d "${good:-1970-01-01}" +%s || echo 0)" &&
+                 [ $(( $(date +%s) - made )) -gt 259200 ]; then
+                late="The backup is late"
+              fi
+            fi
+          fi
+
+          open="$(gh issue list --repo "$REPOSITORY" --state open --limit 200 \
+            --json number,title --jq \
+            'map(select(.title | startswith("Capture is down")))[0].number // empty')"
+
+          if [ -n "$why" ] && [ -z "$open" ]; then
+            printf '@%s\n\nHours since the last publish: %s\nError kind: %s\nPage: %s\n' \
+              "$owner" "$age" "$kind" "$page" > body.md
+            gh issue create --repo "$REPOSITORY" \
+              --title "Capture is down: $why" --body-file body.md
+          elif [ -z "$why" ] && [ -n "$open" ]; then
+            gh issue close "$open" --repo "$REPOSITORY" --comment "Recovered"
+          fi
+
+          if [ -z "$why" ]; then
+            open="$(gh issue list --repo "$REPOSITORY" --state open --limit 200 \
+              --json number,title --jq \
+              'map(select(.title == "The backup is late"))[0].number // empty')"
+            if [ -n "$late" ] && [ -z "$open" ]; then
+              gh issue create --repo "$REPOSITORY" --title "$late" \
+                --body "@$owner No recent good copy is on record. Page: $page"
+            elif [ -z "$late" ] && [ -n "$open" ]; then
+              gh issue close "$open" --repo "$REPOSITORY" --comment "Recovered"
+            fi
+          fi
+          echo "Verdict: ${why:-${late:-healthy}}. Hours since the last publish: $age."
